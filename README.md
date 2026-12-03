@@ -9,10 +9,7 @@ Les versions prêtes à l'emploi sont destinées à être publiées dans les **G
 dépôt. Une release contient :
 
 - `Naga-Viewer-Setup-win-x64.exe` : installateur Windows avec assistant.
-- `Naga-Viewer-Client-debug.apk` : application Android installable pour les tests.
-- éventuellement `Naga-Viewer-Server-win-x64.zip` : version portable du serveur.
-
-Si aucune release n'est disponible, voir [Compiler les fichiers de partage](#compiler-les-fichiers-de-partage).
+- `Naga-Viewer-Client.apk` : application Android installable pour les tests.
 
 ### PC Windows
 
@@ -28,7 +25,7 @@ ne demande pas de droits administrateur.
 
 ### Tablette ou téléphone Android
 
-1. Télécharger `Naga-Viewer-Client-debug.apk` et l'ouvrir depuis **Fichiers** ou **Téléchargements**.
+1. Télécharger `Naga-Viewer-Client.apk` et l'ouvrir depuis **Fichiers** ou **Téléchargements**.
 2. Si Android le demande, autoriser l'installation d'applications provenant de cette source, puis
    installer Naga-Viewer.
 3. Connecter l'appareil au même réseau local que le PC et ouvrir l'application.

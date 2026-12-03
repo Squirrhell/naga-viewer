@@ -19,14 +19,12 @@
 *.suo
 *.user
 *.pdb
-*.apk
+/client/**/*.apk
 *.aab
 *.jks
 *.keystore
 keystore.properties
 
-# Packaged release artifacts
-/dist/
 
 # Operating system files
 Thumbs.db
