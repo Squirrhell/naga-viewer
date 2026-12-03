@@ -1,0 +1,11 @@
+<resources>
+    <color name="primary">#7819C5</color>
+    <color name="primary_dark">#5B0D9D</color>
+    <color name="background">#F4F1F7</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_tint">#FAF9FC</color>
+    <color name="text_primary">#271F2E</color>
+    <color name="text_secondary">#706778</color>
+    <color name="border">#E7E2EA</color>
+    <color name="screen_background">#151319</color>
+</resources>
