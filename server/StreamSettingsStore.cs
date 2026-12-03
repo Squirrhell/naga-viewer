@@ -1,6 +1,4 @@
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Configuration.EnvironmentVariables;
-using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.FileProviders;
 using System.Text.Json;
 
@@ -15,28 +13,16 @@ internal static class StreamSettingsStore
 
     private static string SettingsPath => Path.Combine(SettingsDirectory, SettingsFileName);
 
-    public static void AddToConfiguration(IConfigurationBuilder configuration)
+    public static void AddToConfiguration(IConfigurationBuilder configuration, string[] args)
     {
         Directory.CreateDirectory(SettingsDirectory);
-        var source = new JsonConfigurationSource
-        {
-            Path = SettingsFileName,
-            FileProvider = new PhysicalFileProvider(SettingsDirectory),
-            Optional = true,
-            ReloadOnChange = false
-        };
-
-        var insertAt = configuration.Sources.Count;
-        for (var i = 0; i < configuration.Sources.Count; i++)
-        {
-            if (configuration.Sources[i] is EnvironmentVariablesConfigurationSource)
-            {
-                insertAt = i;
-                break;
-            }
-        }
-
-        configuration.Sources.Insert(insertAt, source);
+        configuration.AddJsonFile(
+            new PhysicalFileProvider(SettingsDirectory),
+            SettingsFileName,
+            optional: true,
+            reloadOnChange: false);
+        configuration.AddEnvironmentVariables();
+        configuration.AddCommandLine(args);
     }
 
     public static void Save(int fps, int quality, int maxWidth)
