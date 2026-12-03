@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Globalization;
 using System.Security;
 using System.Windows.Forms;
 
@@ -26,6 +27,11 @@ internal sealed class MainForm : Form
     private readonly Panel _sharePage = new();
     private readonly Panel _settingsPage = new();
     private readonly ToggleSwitch _startupSwitch = new();
+    private readonly TextBox _fpsInput = new();
+    private readonly TextBox _maxWidthInput = new();
+    private readonly TextBox _qualityInput = new();
+    private readonly RoundedButton _saveSettingsButton = new();
+    private readonly Label _settingsStatus = new();
     private readonly NotifyIcon _trayIcon = new();
     private readonly ToolStripMenuItem _trayShareItem = new("Activer le partage");
     private readonly bool _startInTray;
@@ -350,21 +356,22 @@ internal sealed class MainForm : Form
         var settingsCard = new RoundedPanel
         {
             Dock = DockStyle.Top,
-            Height = 178,
+            Height = 304,
             BackColor = Color.White,
             CornerRadius = 16,
             Padding = new Padding(20)
         };
 
         AddSettingRow(settingsCard, "Port du serveur", _options.Port.ToString(), 20);
-        AddSettingRow(settingsCard, "Fréquence cible", $"{_options.Fps} images/s", 54);
-        AddSettingRow(settingsCard, "Largeur maximale", _options.MaxWidth > 0
-            ? $"{_options.MaxWidth} px"
-            : "Sans limite", 88);
+        AddSettingInput(settingsCard, "FPS cible (1–120)", _fpsInput, _options.Fps, 1, 120, 55);
+        AddSettingInput(settingsCard, "Largeur max. (0 = native)", _maxWidthInput,
+            _options.MaxWidth, 0, 7680, 93);
+        AddSettingInput(settingsCard, "Qualité JPEG (1–100)", _qualityInput,
+            _options.Quality, 1, 100, 131);
 
         var startupLabel = CreateLabel("Démarrer avec Windows", 9, FontStyle.Bold, Ink);
-        startupLabel.Location = new Point(20, 132);
-        _startupSwitch.Location = new Point(settingsCard.Width - 76, 126);
+        startupLabel.Location = new Point(20, 174);
+        _startupSwitch.Location = new Point(settingsCard.Width - 76, 168);
         _startupSwitch.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         _startupSwitch.AccessibleName = "Lancer Naga-Viewer au démarrage de Windows";
         try
@@ -380,10 +387,98 @@ internal sealed class MainForm : Form
                 MessageBoxIcon.Error);
         }
         _startupSwitch.Toggled += StartupSettingChanged;
-        settingsCard.Controls.AddRange([startupLabel, _startupSwitch]);
+        _saveSettingsButton.Text = "Enregistrer";
+        _saveSettingsButton.Location = new Point(20, 216);
+        _saveSettingsButton.Size = new Size(132, 36);
+        _saveSettingsButton.BackColor = Purple;
+        _saveSettingsButton.ForeColor = Color.White;
+        _saveSettingsButton.FlatAppearance.MouseOverBackColor = Color.FromArgb(145, 66, 207);
+        _saveSettingsButton.FlatAppearance.MouseDownBackColor = PurpleDark;
+        _saveSettingsButton.Click += SaveStreamSettings;
+
+        _settingsStatus.AutoSize = false;
+        _settingsStatus.Location = new Point(166, 220);
+        _settingsStatus.Size = new Size(340, 28);
+        _settingsStatus.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        _settingsStatus.ForeColor = Muted;
+
+        settingsCard.Controls.AddRange([
+            startupLabel, _startupSwitch, _saveSettingsButton, _settingsStatus
+        ]);
 
         pageLayout.Controls.Add(settingsCard, 0, 0);
         _settingsPage.Controls.Add(pageLayout);
+    }
+
+    private static void AddSettingInput(
+        Control parent,
+        string labelText,
+        TextBox input,
+        int value,
+        int minimum,
+        int maximum,
+        int top)
+    {
+        var label = CreateLabel(labelText, 9, FontStyle.Regular, Muted);
+        label.Location = new Point(20, top);
+        label.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+
+        input.Text = Math.Clamp(value, minimum, maximum).ToString(CultureInfo.InvariantCulture);
+        input.Location = new Point(parent.Width - 170, top - 2);
+        input.Width = 130;
+        input.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        input.BorderStyle = BorderStyle.FixedSingle;
+        input.BackColor = Color.White;
+        input.ForeColor = Ink;
+        input.Font = new Font("Segoe UI", 9.5f);
+        input.TextAlign = HorizontalAlignment.Right;
+        input.MaxLength = 5;
+        input.AccessibleName = labelText;
+
+        parent.Controls.AddRange([label, input]);
+    }
+
+    private void SaveStreamSettings(object? sender, EventArgs e)
+    {
+        if (!TryReadSetting(_fpsInput, "FPS cible", 1, 120, out var fps) ||
+            !TryReadSetting(_maxWidthInput, "Largeur maximale", 0, 7680, out var maxWidth) ||
+            !TryReadSetting(_qualityInput, "Qualité JPEG", 1, 100, out var quality))
+            return;
+
+        try
+        {
+            StreamSettingsStore.Save(fps, quality, maxWidth);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            MessageBox.Show(this,
+                $"Impossible d'enregistrer les paramètres du flux.\n\n{ex.Message}",
+                "Paramètres du flux",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            return;
+        }
+
+        _options.Fps = fps;
+        _options.MaxWidth = maxWidth;
+        _options.Quality = quality;
+        _settingsStatus.Text = "Enregistré et appliqué.";
+    }
+
+    private bool TryReadSetting(TextBox input, string settingName, int minimum, int maximum, out int value)
+    {
+        if (int.TryParse(input.Text, NumberStyles.None, CultureInfo.InvariantCulture, out value) &&
+            value >= minimum && value <= maximum)
+            return true;
+
+        MessageBox.Show(this,
+            $"{settingName} doit être un nombre entier compris entre {minimum} et {maximum}.",
+            "Valeur invalide",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Warning);
+        input.Focus();
+        input.SelectAll();
+        return false;
     }
 
     private void ConfigureTrayMenu()

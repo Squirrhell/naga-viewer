@@ -49,7 +49,6 @@ public sealed class CaptureService : BackgroundService
 
     private void Run(CancellationToken ct)
     {
-        var interval = TimeSpan.FromSeconds(1.0 / Math.Max(1, _opt.Fps));
         var clock = Stopwatch.StartNew();
         var lastEncode = TimeSpan.Zero;
         bool dirty = false, wasIdle = true;
@@ -65,6 +64,7 @@ public sealed class CaptureService : BackgroundService
                     continue;
                 }
 
+                var interval = TimeSpan.FromSeconds(1.0 / Math.Max(1, _opt.Fps));
                 var selectedDeviceName = _displaySelection.DeviceName;
                 if (!string.Equals(_activeDeviceName, selectedDeviceName, StringComparison.OrdinalIgnoreCase))
                 {

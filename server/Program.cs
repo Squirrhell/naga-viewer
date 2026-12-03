@@ -21,6 +21,7 @@ internal static class Program
             Args = serverArgs,
             ContentRootPath = AppContext.BaseDirectory
         });
+        StreamSettingsStore.AddToConfiguration(builder.Configuration);
         var options = builder.Configuration.GetSection("Stream").Get<StreamOptions>() ?? new StreamOptions();
         if (string.IsNullOrWhiteSpace(options.Pin))
             options.Pin = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");

@@ -70,6 +70,12 @@ netsh advfirewall firewall delete rule name="SpaceDesk MVP"
 Les valeurs peuvent aussi être surchargées en ligne de commande, par exemple :
 `dotnet run -c Release -- --Stream:Fps=20 --Stream:Quality=60 --Stream:Pin=123456`
 
+Les paramètres **FPS cible**, **largeur maximale** et **qualité JPEG** sont également modifiables
+dans **Paramètres** de l'application. Le bouton **Enregistrer** les applique immédiatement et les
+conserve dans `%LOCALAPPDATA%\Naga-Viewer\settings.json` pour les prochains démarrages. Une largeur
+de `0` conserve la résolution native de l'écran. Les variables d'environnement et arguments de
+ligne de commande gardent la priorité sur ces réglages enregistrés.
+
 ## 4. Comment ça fonctionne
 
 ### Vue d'ensemble
