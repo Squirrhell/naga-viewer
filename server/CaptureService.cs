@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -10,8 +11,8 @@ using MapFlags = Vortice.Direct3D11.MapFlags;
 namespace ViewerMvp.Server;
 
 /// <summary>
-/// Capture l'écran sélectionné avec la Desktop Duplication API (DXGI),
-/// encode en JPEG et publie dans le FrameHub. Ne travaille que s'il y a au moins un viewer.
+/// Capture l'écran sélectionné avec la Desktop Duplication API (DXGI)
+/// et transmet les pixels bruts à FFmpeg. Ne travaille que s'il y a au moins un viewer.
 /// </summary>
 public sealed class CaptureService : BackgroundService
 {
@@ -19,6 +20,7 @@ public sealed class CaptureService : BackgroundService
     private readonly StreamOptions _opt;
     private readonly DisplaySelection _displaySelection;
     private readonly ILogger<CaptureService> _log;
+    private readonly UdpH264Hub _h264;
 
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _ctx;
@@ -27,19 +29,19 @@ public sealed class CaptureService : BackgroundService
     private int _w, _h;
     private string? _activeDeviceName;
 
-    private readonly ImageCodecInfo _jpeg =
-        ImageCodecInfo.GetImageEncoders().First(e => e.MimeType == "image/jpeg");
-    private readonly MemoryStream _ms = new();
+    private byte[]? _rawFrame;
 
     public CaptureService(
         FrameHub hub,
         StreamOptions opt,
         DisplaySelection displaySelection,
+        UdpH264Hub h264,
         ILogger<CaptureService> log)
     {
         _hub = hub;
         _opt = opt;
         _displaySelection = displaySelection;
+        _h264 = h264;
         _log = log;
     }
 
@@ -51,7 +53,7 @@ public sealed class CaptureService : BackgroundService
     {
         var clock = Stopwatch.StartNew();
         var lastEncode = TimeSpan.Zero;
-        bool dirty = false, wasIdle = true;
+        bool dirty = false, wasIdle = true, hasCapturedFrame = false;
 
         while (!ct.IsCancellationRequested)
         {
@@ -69,8 +71,9 @@ public sealed class CaptureService : BackgroundService
                 if (!string.Equals(_activeDeviceName, selectedDeviceName, StringComparison.OrdinalIgnoreCase))
                 {
                     if (_dup != null) DisposeDuplication();
-                    _hub.Clear();
+                    _h264.RestartEncoder();
                     dirty = true;
+                    hasCapturedFrame = false;
                 }
 
                 if (_dup == null) InitDuplication(selectedDeviceName);
@@ -90,6 +93,7 @@ public sealed class CaptureService : BackgroundService
                             using var tex = res!.QueryInterface<ID3D11Texture2D>();
                             _ctx!.CopyResource(_staging!, tex);
                             dirty = true;
+                            hasCapturedFrame = true;
                         }
                     }
                     _dup.ReleaseFrame();
@@ -102,6 +106,7 @@ public sealed class CaptureService : BackgroundService
                 {
                     _log.LogWarning("Accès perdu (changement de résolution, UAC, verrouillage...). Réinitialisation.");
                     DisposeDuplication();
+                    hasCapturedFrame = false;
                     if (ct.WaitHandle.WaitOne(50)) break;
                     continue;
                 }
@@ -112,9 +117,10 @@ public sealed class CaptureService : BackgroundService
 
                 if (ct.IsCancellationRequested) break;
 
-                if (dirty && clock.Elapsed - lastEncode >= interval)
+                if (dirty && hasCapturedFrame && clock.Elapsed - lastEncode >= interval)
                 {
-                    _hub.Publish(EncodeFromStaging());
+                    var rawFrame = CaptureRawFrame(out var width, out var height);
+                    _h264.WriteFrame(rawFrame, width, height);
                     dirty = false;
                     lastEncode = clock.Elapsed;
                 }
@@ -123,6 +129,7 @@ public sealed class CaptureService : BackgroundService
             {
                 _log.LogError(ex, "Erreur de capture, nouvelle tentative dans 1 s");
                 DisposeDuplication();
+                hasCapturedFrame = false;
                 if (ct.WaitHandle.WaitOne(1000)) break;
             }
         }
@@ -199,37 +206,44 @@ public sealed class CaptureService : BackgroundService
         _activeDeviceName = null;
     }
 
-    private byte[] EncodeFromStaging()
+    private byte[] CaptureRawFrame(out int width, out int height)
     {
         var map = _ctx!.Map(_staging!, 0, MapMode.Read, MapFlags.None);
         try
         {
             using var src = new Bitmap(_w, _h, (int)map.RowPitch,
                 PixelFormat.Format32bppRgb, map.DataPointer);
+            width = _opt.MaxWidth > 0 && _w > _opt.MaxWidth ? _opt.MaxWidth : _w;
+            width = Math.Max(2, width & ~1);
+            height = Math.Max(2, ((int)((long)_h * width / _w)) & ~1);
 
-            Bitmap toSave = src;
-            Bitmap? scaled = null;
-
-            if (_opt.MaxWidth > 0 && _w > _opt.MaxWidth)
+            using var output = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+            using (var graphics = Graphics.FromImage(output))
             {
-                int dw = _opt.MaxWidth;
-                int dh = (int)((long)_h * dw / _w) & ~1;
-                scaled = new Bitmap(dw, dh, PixelFormat.Format24bppRgb);
-                using (var g = Graphics.FromImage(scaled))
-                {
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
-                    g.PixelOffsetMode = PixelOffsetMode.HighSpeed;
-                    g.DrawImage(src, 0, 0, dw, dh);
-                }
-                toSave = scaled;
+                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                graphics.DrawImage(src, 0, 0, width, height);
             }
 
-            _ms.SetLength(0);
-            using var ep = new EncoderParameters(1);
-            ep.Param[0] = new EncoderParameter(Encoder.Quality, (long)Math.Clamp(_opt.Quality, 1, 100));
-            toSave.Save(_ms, _jpeg, ep);
-            scaled?.Dispose();
-            return _ms.ToArray();
+            var frameLength = checked(width * height * 3);
+            if (_rawFrame is null || _rawFrame.Length != frameLength)
+                _rawFrame = new byte[frameLength];
+
+            var rectangle = new Rectangle(0, 0, width, height);
+            var data = output.LockBits(rectangle, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                var rowLength = checked(width * 3);
+                for (var row = 0; row < height; row++)
+                    Marshal.Copy(IntPtr.Add(data.Scan0, row * data.Stride),
+                        _rawFrame, row * rowLength, rowLength);
+            }
+            finally
+            {
+                output.UnlockBits(data);
+            }
+
+            return _rawFrame;
         }
         finally
         {

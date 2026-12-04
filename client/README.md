@@ -60,5 +60,3 @@ Pour la connexion manuelle, entrer l'adresse IPv4 du PC, par exemple `192.168.1.
 puis vérifier l'empreinte affichée dans l'application Windows avant de l'approuver et saisir le PIN.
 Cette option sert de secours si le réseau bloque le multicast mDNS.
 
-La page et les endpoints navigateur côté serveur restent en place jusqu'à la validation du client
-Android sur un appareil.

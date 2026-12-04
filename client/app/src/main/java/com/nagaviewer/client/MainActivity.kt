@@ -2,13 +2,19 @@ package com.nagaviewer.client
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.Uri
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -17,13 +23,17 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
+import android.view.SurfaceView
 import android.widget.LinearLayout
+import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
-import android.graphics.BitmapFactory
 import java.io.IOException
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
 import java.security.GeneralSecurityException
 import java.security.cert.CertificateException
 import java.util.ArrayDeque
@@ -32,9 +42,12 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
+import org.json.JSONObject
 
 private data class ServerEndpoint(
     val name: String,
@@ -51,15 +64,16 @@ private data class ServerEndpoint(
 class MainActivity : Activity() {
     private lateinit var nsdManager: NsdManager
     private lateinit var homePanel: LinearLayout
-    private lateinit var viewerPanel: LinearLayout
+    private lateinit var viewerPanel: FrameLayout
     private lateinit var viewerToolbar: View
     private lateinit var discoveryStatus: TextView
     private lateinit var emptyState: TextView
     private lateinit var viewerStatus: TextView
     private lateinit var viewerTitle: TextView
+    private lateinit var viewerFps: TextView
     private lateinit var serverList: LinearLayout
     private lateinit var manualAddress: EditText
-    private lateinit var screenImage: ImageView
+    private lateinit var screenImage: SurfaceView
     private lateinit var fullscreenButton: Button
     private lateinit var pinStore: PinStore
     private lateinit var certificateTrustStore: CertificateTrustStore
@@ -81,27 +95,86 @@ class MainActivity : Activity() {
     private var discoveryActive = false
     private var resolvingService = false
     private var isFullscreen = false
+    private var fpsFrameCount = 0
+    private var fpsWindowStartMs = 0L
+
+    private fun installCrashReporter() {
+        val originalHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, exception ->
+            saveCrashReport(exception)
+            originalHandler?.uncaughtException(thread, exception)
+        }
+    }
+
+    private fun saveCrashReport(exception: Throwable) {
+        val writer = StringWriter()
+        exception.printStackTrace(PrintWriter(writer))
+        getSharedPreferences(CRASH_PREFERENCES, Context.MODE_PRIVATE)
+            .edit()
+            .putString(CRASH_KEY, writer.toString())
+            .commit()
+    }
+
+    private fun showPreviousCrashReport() {
+        val preferences = getSharedPreferences(CRASH_PREFERENCES, Context.MODE_PRIVATE)
+        val report = preferences.getString(CRASH_KEY, null) ?: return
+        preferences.edit().remove(CRASH_KEY).commit()
+        val summary = report.lineSequence()
+            .firstOrNull { it.startsWith("android.") || it.startsWith("java.") || it.startsWith("kotlin.") }
+            ?: report.lineSequence().firstOrNull()
+        AlertDialog.Builder(this)
+            .setTitle("Erreur au démarrage précédent")
+            .setMessage(summary ?: "Le rapport est vide.")
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    private fun setFallbackScreen(exception: Throwable) {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 48, 48, 48)
+        }
+        panel.addView(TextView(this).apply {
+            text = "Naga-Viewer ne peut pas démarrer"
+            textSize = 20f
+        })
+        panel.addView(TextView(this).apply {
+            text = exception.javaClass.simpleName + ": " + (exception.message ?: "erreur inconnue")
+            textSize = 16f
+            setPadding(0, 24, 0, 0)
+        })
+        setContentView(panel)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
-
-        pinStore = PinStore(applicationContext)
-        certificateTrustStore = CertificateTrustStore(applicationContext)
-        nsdManager = getSystemService(NsdManager::class.java)
-        homePanel = findViewById(R.id.homePanel)
-        viewerPanel = findViewById(R.id.viewerPanel)
-        viewerToolbar = findViewById(R.id.viewerToolbar)
-        discoveryStatus = findViewById(R.id.discoveryStatus)
-        emptyState = findViewById(R.id.emptyState)
-        viewerStatus = findViewById(R.id.viewerStatus)
-        viewerTitle = findViewById(R.id.viewerTitle)
-        serverList = findViewById(R.id.serverList)
-        manualAddress = findViewById(R.id.manualAddress)
-        screenImage = findViewById(R.id.screenImage)
-        fullscreenButton = findViewById(R.id.fullscreenButton)
-        homePanel.isFocusableInTouchMode = true
-        homePanel.requestFocus()
+        installCrashReporter()
+        try {
+            setContentView(R.layout.activity_main)
+            pinStore = PinStore(applicationContext)
+            certificateTrustStore = CertificateTrustStore(applicationContext)
+            nsdManager = getSystemService(NsdManager::class.java)
+            homePanel = findViewById(R.id.homePanel)
+            viewerPanel = findViewById(R.id.viewerPanel)
+            viewerToolbar = findViewById(R.id.viewerToolbar)
+            discoveryStatus = findViewById(R.id.discoveryStatus)
+            emptyState = findViewById(R.id.emptyState)
+            viewerStatus = findViewById(R.id.viewerStatus)
+            viewerTitle = findViewById(R.id.viewerTitle)
+            viewerFps = findViewById(R.id.viewerFps)
+            serverList = findViewById(R.id.serverList)
+            manualAddress = findViewById(R.id.manualAddress)
+            screenImage = findViewById(R.id.screenImage)
+            fullscreenButton = findViewById(R.id.fullscreenButton)
+            homePanel.visibility = View.VISIBLE
+            viewerPanel.visibility = View.GONE
+            homePanel.isFocusableInTouchMode = true
+            homePanel.requestFocus()
+        } catch (exception: Throwable) {
+            saveCrashReport(exception)
+            setFallbackScreen(exception)
+            return
+        }
 
         findViewById<Button>(R.id.scanButton).setOnClickListener {
             stopDiscovery()
@@ -120,11 +193,21 @@ class MainActivity : Activity() {
         screenImage.setOnClickListener {
             if (isFullscreen) setFullscreen(false)
         }
+        showPreviousCrashReport()
     }
 
     override fun onResume() {
         super.onResume()
-        startDiscovery()
+        mainHandler.postDelayed({
+            if (!isFinishing) {
+                try {
+                    startDiscovery()
+                } catch (exception: Throwable) {
+                    saveCrashReport(exception)
+                    discoveryStatus.text = "Découverte mDNS indisponible : ${exception.message ?: "erreur inconnue"}"
+                }
+            }
+        }, 300)
     }
 
     override fun onPause() {
@@ -477,33 +560,35 @@ class MainActivity : Activity() {
     ) {
         stopCurrentStream()
         val generation = streamGeneration.get()
-        val streamUrl = Uri.parse(endpoint.baseUrl).buildUpon()
-            .appendPath("stream")
+        val sessionUrl = Uri.parse(endpoint.baseUrl).buildUpon()
+            .appendPath("session")
             .appendQueryParameter("pin", pin)
             .build()
             .toString()
 
         homePanel.visibility = View.GONE
         viewerPanel.visibility = View.VISIBLE
-        screenImage.setImageDrawable(null)
+        fpsFrameCount = 0
+        fpsWindowStartMs = SystemClock.elapsedRealtime()
+        viewerFps.text = "0 FPS"
         viewerTitle.text = endpoint.name
         viewerStatus.text = "Connexion à ${endpoint.name}…"
 
         streamTask = streamExecutor.submit {
             var connection: HttpURLConnection? = null
+            var udpReader: UdpH264StreamReader? = null
+            var decoder: MediaCodec? = null
             try {
                 val pinnedFingerprint = certificateTrustStore.get(endpoint.storageId)
                     ?: throw CertificateException("Le certificat HTTPS du serveur n'a pas été vérifié.")
-                val currentConnection = URL(streamUrl).openConnection() as HttpsURLConnection
+                val currentConnection = URL(sessionUrl).openConnection() as HttpsURLConnection
                 connection = currentConnection
                 activeConnection = currentConnection
                 currentConnection.sslSocketFactory =
                     ServerTls.pinnedSocketFactory(pinnedFingerprint)
-                // La vérification d'empreinte remplace la vérification du nom d'hôte pour ce certificat local.
                 currentConnection.hostnameVerifier = HostnameVerifier { _, _ -> true }
                 currentConnection.connectTimeout = CONNECT_TIMEOUT_MS
                 currentConnection.readTimeout = 0
-                currentConnection.setRequestProperty("Accept", "multipart/x-mixed-replace")
 
                 val responseCode = currentConnection.responseCode
                 if (responseCode != HttpURLConnection.HTTP_OK) {
@@ -534,6 +619,11 @@ class MainActivity : Activity() {
                     throw IOException(response?.takeIf { it.isNotBlank() } ?: message)
                 }
 
+                val session = JSONObject(currentConnection.inputStream.bufferedReader().use { it.readText() })
+                val udpPort = session.getInt("udpPort")
+                val token = session.getString("token")
+                val streamFps = session.optInt("fps", 30).coerceIn(1, 120)
+
                 val connectionMessage = if (rememberPin) {
                     try {
                         pinStore.save(endpoint.storageId, pin)
@@ -545,16 +635,99 @@ class MainActivity : Activity() {
                     "Flux connecté."
                 }
                 viewerStatus.postIfCurrent(generation, connectionMessage)
-                MjpegStreamReader(currentConnection.inputStream).readFrames { jpeg ->
-                    val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
-                        ?: throw IOException("Image JPEG invalide reçue du serveur.")
-                    mainHandler.post {
-                        if (streamGeneration.get() == generation && !isFinishing) {
-                            screenImage.setImageBitmap(bitmap)
+
+                var sps: ByteArray? = null
+                var pps: ByteArray? = null
+                val outputBufferInfo = MediaCodec.BufferInfo()
+                var framePtsUs = 0L
+
+                udpReader = UdpH264StreamReader(endpoint.host, udpPort, token)
+                udpReader.read { accessUnit ->
+                    var codecConfigurationChanged = false
+                    splitAnnexBNals(accessUnit).forEach { nal ->
+                        val payload = stripStartCode(nal)
+                        when (payload.firstOrNull()?.toInt()?.and(0x1f)) {
+                            7 -> {
+                                if (sps?.contentEquals(payload) != true) codecConfigurationChanged = true
+                                sps = payload
+                            }
+                            8 -> {
+                                if (pps?.contentEquals(payload) != true) codecConfigurationChanged = true
+                                pps = payload
+                            }
                         }
                     }
+                    if (codecConfigurationChanged && decoder != null) {
+                        releaseDecoder(decoder)
+                        decoder = null
+                    }
+                    if (decoder == null && sps != null && pps != null) {
+                        val currentSps = sps!!
+                        val currentPps = pps!!
+                        val dimensions = parseSpsDimensions(currentSps)
+                        val width = dimensions?.first ?: 1280
+                        val height = dimensions?.second ?: 720
+                        val format = MediaFormat.createVideoFormat("video/avc", width, height)
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(withStartCode(currentSps)))
+                        format.setByteBuffer("csd-1", ByteBuffer.wrap(withStartCode(currentPps)))
+                        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
+                        format.setInteger(MediaFormat.KEY_PUSH_BLANK_BUFFERS_ON_STOP, 1)
+                        val decoderSurface = prepareDecoderSurface(width, height, generation)
+                        val names = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+                            .filter { !it.isEncoder && it.supportedTypes.any { type -> type.equals("video/avc", ignoreCase = true) } }
+                            .sortedBy {
+                                it.name.contains("google", ignoreCase = true) ||
+                                    it.name.startsWith("c2.android", ignoreCase = true)
+                            }
+                            .map { it.name }
+                        var configured: MediaCodec? = null
+                        for (name in names) {
+                            var candidate: MediaCodec? = null
+                            try {
+                                candidate = MediaCodec.createByCodecName(name)
+                                candidate!!.configure(format, decoderSurface, null, 0)
+                                candidate!!.start()
+                                configured = candidate
+                                break
+                            } catch (_: Exception) {
+                                try { candidate?.release() } catch (_: Exception) { }
+                            }
+                        }
+                        decoder = configured
+                            ?: throw IOException("Aucun décodeur H.264 disponible sur cet appareil.")
+                    }
+
+                    val activeDecoder = decoder ?: return@read
+                    val inputIndex = activeDecoder.dequeueInputBuffer(10_000)
+                    if (inputIndex >= 0) {
+                        val input = activeDecoder.getInputBuffer(inputIndex)
+                            ?: throw IOException("Tampon H.264 indisponible.")
+                        input.clear()
+                        input.put(accessUnit)
+                        activeDecoder.queueInputBuffer(inputIndex, 0, accessUnit.size, framePtsUs, 0)
+                        framePtsUs += 1_000_000L / streamFps
+                    }
+
+                    while (true) {
+                        val outputIndex = activeDecoder.dequeueOutputBuffer(outputBufferInfo, 0)
+                        if (outputIndex >= 0) activeDecoder.releaseOutputBuffer(outputIndex, true)
+                        else break
+                    }
+
+                    fpsFrameCount++
+                    val now = SystemClock.elapsedRealtime()
+                    val elapsed = now - fpsWindowStartMs
+                    if (elapsed >= 1_000) {
+                        val fps = (fpsFrameCount * 1_000L / elapsed).toInt().coerceAtLeast(0)
+                        mainHandler.post {
+                            if (streamGeneration.get() == generation && !isFinishing) {
+                                viewerFps.text = "$fps FPS"
+                            }
+                        }
+                        fpsFrameCount = 0
+                        fpsWindowStartMs = now
+                    }
                 }
-                throw IOException("Le serveur a fermé le flux.")
             } catch (exception: Exception) {
                 if (streamGeneration.get() == generation) {
                     viewerStatus.postIfCurrent(
@@ -563,6 +736,8 @@ class MainActivity : Activity() {
                     )
                 }
             } finally {
+                udpReader?.leave()
+                releaseDecoder(decoder)
                 connection?.disconnect()
                 if (activeConnection === connection) activeConnection = null
             }
@@ -580,7 +755,6 @@ class MainActivity : Activity() {
         stopCurrentStream()
         viewerPanel.visibility = View.GONE
         homePanel.visibility = View.VISIBLE
-        screenImage.setImageDrawable(null)
     }
 
     @Suppress("DEPRECATION")
@@ -589,16 +763,20 @@ class MainActivity : Activity() {
         isFullscreen = enabled
         viewerToolbar.visibility = if (enabled) View.GONE else View.VISIBLE
         val imageLayout = screenImage.layoutParams as ViewGroup.MarginLayoutParams
-        val margin = if (enabled) 0 else (12 * resources.displayMetrics.density).toInt()
-        imageLayout.setMargins(margin, margin, margin, margin)
+        val density = resources.displayMetrics.density
+        val sideMargin = (12 * density).toInt()
+        val topMargin = if (enabled) 0 else (84 * density).toInt()
+        imageLayout.setMargins(sideMargin, topMargin, sideMargin, sideMargin)
         screenImage.layoutParams = imageLayout
-        screenImage.clipToOutline = !enabled
-        if (enabled) {
-            screenImage.background = null
-        } else {
-            screenImage.setBackgroundResource(R.drawable.screen_frame)
-        }
-
+        val fpsLayout = viewerFps.layoutParams as ViewGroup.MarginLayoutParams
+        val fpsTopMargin = if (enabled) (14 * density).toInt() else (86 * density).toInt()
+        fpsLayout.setMargins(
+            (14 * density).toInt(),
+            fpsTopMargin,
+            (14 * density).toInt(),
+            (14 * density).toInt()
+        )
+        viewerFps.layoutParams = fpsLayout
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val controller = window.insetsController
             val systemBars = WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
@@ -641,9 +819,196 @@ class MainActivity : Activity() {
         streamTask = null
     }
 
+    private fun prepareDecoderSurface(width: Int, height: Int, generation: Long): android.view.Surface {
+        val completed = CountDownLatch(1)
+        var surface: android.view.Surface? = null
+        var failure: RuntimeException? = null
+        mainHandler.post {
+            try {
+                if (streamGeneration.get() != generation || isFinishing) {
+                    failure = IllegalStateException("La connexion vidéo a été arrêtée.")
+                } else {
+                    screenImage.holder.setFixedSize(width, height)
+                    surface = screenImage.holder.surface
+                }
+            } catch (exception: RuntimeException) {
+                failure = exception
+            } finally {
+                completed.countDown()
+            }
+        }
+        if (!completed.await(5, TimeUnit.SECONDS)) {
+            throw IOException("Délai dépassé lors de la préparation de la surface vidéo.")
+        }
+        failure?.let { throw IOException("Impossible de préparer la surface vidéo.", it) }
+        return surface?.takeIf { it.isValid }
+            ?: throw IOException("La surface vidéo Android n'est pas disponible.")
+    }
+
+    private fun releaseDecoder(codec: MediaCodec?) {
+        if (codec == null) return
+        try {
+            codec.stop()
+        } catch (_: IllegalStateException) {
+        } finally {
+            codec.release()
+        }
+    }
+
+    private fun stripStartCode(nal: ByteArray): ByteArray {
+        return when {
+            nal.size >= 4 && nal[0] == 0.toByte() && nal[1] == 0.toByte() &&
+                nal[2] == 0.toByte() && nal[3] == 1.toByte() -> nal.copyOfRange(4, nal.size)
+            nal.size >= 3 && nal[0] == 0.toByte() && nal[1] == 0.toByte() &&
+                nal[2] == 1.toByte() -> nal.copyOfRange(3, nal.size)
+            else -> nal
+        }
+    }
+
+    private fun withStartCode(nal: ByteArray): ByteArray =
+        byteArrayOf(0, 0, 0, 1) + nal
+
+    private fun splitAnnexBNals(data: ByteArray): List<ByteArray> {
+        val starts = ArrayList<Pair<Int, Int>>()
+        var index = 0
+        while (index <= data.size - 3) {
+            when {
+                index <= data.size - 4 && data[index] == 0.toByte() &&
+                    data[index + 1] == 0.toByte() && data[index + 2] == 0.toByte() &&
+                    data[index + 3] == 1.toByte() -> {
+                    starts.add(index to 4)
+                    index += 4
+                }
+                data[index] == 0.toByte() && data[index + 1] == 0.toByte() &&
+                    data[index + 2] == 1.toByte() -> {
+                    starts.add(index to 3)
+                    index += 3
+                }
+                else -> index++
+            }
+        }
+        return starts.mapIndexedNotNull { itemIndex, (start, prefixSize) ->
+            val nalStart = start + prefixSize
+            val nalEnd = starts.getOrNull(itemIndex + 1)?.first ?: data.size
+            if (nalStart < nalEnd) data.copyOfRange(nalStart, nalEnd) else null
+        }
+    }
+
+    private fun parseSpsDimensions(sps: ByteArray?): Pair<Int, Int>? {
+        if (sps == null || sps.size < 8) return null
+        val rbsp = removeEmulationPrevention(sps.copyOfRange(1, sps.size))
+        var bit = 0
+        fun readBits(count: Int): Int {
+            var value = 0
+            repeat(count) {
+                value = (value shl 1) or ((rbsp[bit / 8].toInt() shr (7 - bit % 8)) and 1)
+                bit++
+            }
+            return value
+        }
+        fun readUnsignedExpGolomb(): Int {
+            var zeros = 0
+            while (bit < rbsp.size * 8 && readBits(1) == 0) zeros++
+            var value = 1 shl zeros
+            if (zeros > 0) value += readBits(zeros)
+            return value - 1
+        }
+        fun readSignedExpGolomb(): Int {
+            val code = readUnsignedExpGolomb() + 1
+            val sign = code and 1
+            val value = (code + 1) shr 1
+            return if (sign != 0) value else -value
+        }
+
+        return try {
+            val profileIdc = readBits(8)
+            readBits(8) // constraints
+            readBits(8) // level_idc
+            readUnsignedExpGolomb() // sps id
+            var chromaFormat = 1
+            if (profileIdc == 100 || profileIdc == 110 || profileIdc == 122 ||
+                profileIdc == 244 || profileIdc == 44 || profileIdc == 83 ||
+                profileIdc == 86 || profileIdc == 118 || profileIdc == 128
+            ) {
+                chromaFormat = readUnsignedExpGolomb()
+                if (chromaFormat == 3) readBits(1)
+                readUnsignedExpGolomb()
+                readUnsignedExpGolomb()
+                readBits(1)
+                if (readBits(1) == 1) {
+                    val scalingCount = if (chromaFormat != 3) 8 else 12
+                    repeat(scalingCount) { index ->
+                        if (readBits(1) == 1) {
+                            var last = 8
+                            var next = 8
+                            repeat(if (index < 6) 16 else 64) {
+                                if (next != 0) {
+                                    val delta = readSignedExpGolomb()
+                                    next = (last + delta + 256) % 256
+                                }
+                                if (next != 0) last = next
+                            }
+                        }
+                    }
+                }
+            }
+            readUnsignedExpGolomb() // log2_max_frame_num_minus4
+            val picOrderCountType = readUnsignedExpGolomb()
+            if (picOrderCountType == 0) readUnsignedExpGolomb()
+            else if (picOrderCountType == 1) {
+                readBits(1)
+                readSignedExpGolomb()
+                readSignedExpGolomb()
+                repeat(readUnsignedExpGolomb()) { readSignedExpGolomb() }
+            }
+            readUnsignedExpGolomb()
+            readBits(1)
+            val picWidthInMbs = readUnsignedExpGolomb() + 1
+            val picHeightInMapUnits = readUnsignedExpGolomb() + 1
+            val frameMbsOnly = readBits(1)
+            if (frameMbsOnly == 0) readBits(1)
+            readBits(1)
+            val hasCropping = readBits(1) == 1
+            val cropLeft = if (hasCropping) readUnsignedExpGolomb() else 0
+            val cropRight = if (hasCropping) readUnsignedExpGolomb() else 0
+            val cropTop = if (hasCropping) readUnsignedExpGolomb() else 0
+            val cropBottom = if (hasCropping) readUnsignedExpGolomb() else 0
+            val chromaArrayType = chromaFormat
+            val cropUnitX = if (chromaArrayType == 0) 1 else if (chromaArrayType == 3) 1 else 2
+            val cropUnitY = if (chromaArrayType == 0) 2 - frameMbsOnly
+                else (if (chromaArrayType == 1) 2 else 1) * (2 - frameMbsOnly)
+            val width = picWidthInMbs * 16 - (cropLeft + cropRight) * cropUnitX
+            val height = picHeightInMapUnits * 16 * (2 - frameMbsOnly) -
+                (cropTop + cropBottom) * cropUnitY
+            if (width <= 0 || height <= 0) null else Pair(width, height)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun removeEmulationPrevention(data: ByteArray): ByteArray {
+        val result = ArrayList<Byte>(data.size)
+        var i = 0
+        while (i < data.size) {
+            if (i + 2 < data.size && data[i] == 0.toByte() &&
+                data[i + 1] == 0.toByte() && data[i + 2] == 3.toByte()
+            ) {
+                result.add(0)
+                result.add(0)
+                i += 3
+            } else {
+                result.add(data[i])
+                i++
+            }
+        }
+        return result.toByteArray()
+    }
+
     companion object {
         private const val SERVICE_TYPE = "_naga-viewer._tcp."
         private const val DEFAULT_PORT = 5000
         private const val CONNECT_TIMEOUT_MS = 5000
+        private const val CRASH_PREFERENCES = "naga_crash_report"
+        private const val CRASH_KEY = "last_uncaught_exception"
     }
 }

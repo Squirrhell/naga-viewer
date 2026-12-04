@@ -35,7 +35,11 @@ internal sealed class SharingServer : IAsyncDisposable
     public void SelectDisplay(string deviceName)
     {
         _displaySelection.DeviceName = deviceName;
-        _app?.Services.GetService<FrameHub>()?.Clear();
+    }
+
+    public void RestartEncoder()
+    {
+        _app?.Services.GetService<UdpH264Hub>()?.RestartEncoder();
     }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
@@ -144,7 +148,7 @@ internal sealed class SharingServer : IAsyncDisposable
                 new DomainName("_naga-viewer._tcp"),
                 checked((ushort)_options.Port),
                 addresses);
-            profile.AddProperty("protocol", "mjpeg");
+            profile.AddProperty("protocol", "h264");
             profile.AddProperty("scheme", "https");
 
             multicast.Start();
@@ -231,10 +235,10 @@ internal sealed class SharingServer : IAsyncDisposable
         if (errors.Count > 0) DiscoveryError = string.Join(Environment.NewLine, errors);
     }
 
-    public static IReadOnlyList<string> GetViewerUrls(StreamOptions options)
+    public static IReadOnlyList<string> GetStreamUrls(StreamOptions options)
     {
         return GetLocalIpv4Addresses()
-            .Select(address => $"https://{address}:{options.Port}/?pin={options.Pin}")
+            .Select(address => $"https://{address}:{options.Port}/session?pin={options.Pin}")
             .ToArray();
     }
 
@@ -271,6 +275,7 @@ internal sealed class SharingServer : IAsyncDisposable
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(displaySelection);
         builder.Services.AddSingleton<FrameHub>();
+        builder.Services.AddSingleton<UdpH264Hub>();
         builder.Services.AddHostedService<CaptureService>();
         builder.WebHost.ConfigureKestrel(serverOptions =>
             serverOptions.ListenAnyIP(options.Port, listenOptions => listenOptions.UseHttps(certificate)));
@@ -290,77 +295,16 @@ internal sealed class SharingServer : IAsyncDisposable
             await next();
         });
 
-        const string viewerHtml = """
-            <!doctype html>
-            <html><head>
-            <meta charset="utf-8">
-            <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-            <title>Naga-Viewer</title>
-            <style>
-              html,body{margin:0;height:100%;background:#000}
-              img{width:100%;height:100%;object-fit:contain;display:block}
-            </style></head>
-            <body>
-            <img id="v" alt="">
-            <script>
-              const pin = new URLSearchParams(location.search).get('pin') || '';
-              const img = document.getElementById('v');
-              function start(){ img.src = '/stream?pin=' + encodeURIComponent(pin) + '&t=' + Date.now(); }
-              img.onerror = () => setTimeout(start, 1000);
-              img.onclick = () => {
-                if (document.fullscreenElement) document.exitFullscreen();
-                else document.documentElement.requestFullscreen?.();
-              };
-              start();
-            </script>
-            </body></html>
-            """;
-
-        app.MapGet("/", () => Results.Content(viewerHtml, "text/html; charset=utf-8"));
-        app.MapGet("/stream", async (HttpContext ctx, FrameHub hub) =>
+        app.MapGet("/session", (UdpH264Hub hub) =>
         {
-            ctx.Response.ContentType = "multipart/x-mixed-replace; boundary=frame";
-            ctx.Response.Headers.CacheControl = "no-cache, no-store";
-            using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, stopStreams);
-            var ct = streamCts.Token;
-
-            hub.AddViewer();
-            try
+            hub.Start();
+            return Results.Json(new
             {
-                long seq = -1;
-                while (!ct.IsCancellationRequested)
-                {
-                    var (frame, sequence) = await hub.WaitNextAsync(seq, ct);
-                    seq = sequence;
-                    var head = Encoding.ASCII.GetBytes(
-                        $"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {frame.Length}\r\n\r\n");
-                    await ctx.Response.Body.WriteAsync(head, ct);
-                    await ctx.Response.Body.WriteAsync(frame, ct);
-                    await ctx.Response.Body.WriteAsync("\r\n"u8.ToArray(), ct);
-                    await ctx.Response.Body.FlushAsync(ct);
-                }
-            }
-            catch (OperationCanceledException) { }
-            finally
-            {
-                hub.RemoveViewer();
-            }
-        });
-
-        app.MapGet("/frame.jpg", async (HttpContext ctx, FrameHub hub) =>
-        {
-            using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, stopStreams);
-            var ct = streamCts.Token;
-            hub.AddViewer();
-            try
-            {
-                var (frame, _) = await hub.WaitNextAsync(-1, ct);
-                return Results.File(frame, "image/jpeg");
-            }
-            finally
-            {
-                hub.RemoveViewer();
-            }
+                udpPort = hub.Port,
+                token = hub.CreateSession(),
+                protocol = "h264-annexb",
+                fps = options.Fps
+            });
         });
 
         return app;

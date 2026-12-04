@@ -211,12 +211,11 @@
         </ScrollView>
     </LinearLayout>
 
-    <LinearLayout
+    <FrameLayout
         android:id="@+id/viewerPanel"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="@color/screen_background"
-        android:orientation="vertical"
         android:visibility="gone">
 
         <LinearLayout
@@ -282,18 +281,32 @@
                 android:textSize="24sp" />
         </LinearLayout>
 
-        <ImageView
+        <SurfaceView
             android:id="@+id/screenImage"
             android:layout_width="match_parent"
-            android:layout_height="0dp"
+            android:layout_height="match_parent"
             android:layout_marginStart="12dp"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="84dp"
             android:layout_marginEnd="12dp"
             android:layout_marginBottom="12dp"
-            android:layout_weight="1"
-            android:background="@drawable/screen_frame"
-            android:clipToOutline="true"
-            android:contentDescription="Écran partagé"
-            android:scaleType="fitCenter" />
-    </LinearLayout>
+            android:contentDescription="Écran partagé" />
+
+        <TextView
+            android:id="@+id/viewerFps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|end"
+            android:layout_margin="14dp"
+            android:layout_marginTop="86dp"
+            android:background="#CC17131B"
+            android:elevation="4dp"
+            android:paddingStart="8dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="4dp"
+            android:text="0 FPS"
+            android:textColor="@android:color/white"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+    </FrameLayout>
 </FrameLayout>

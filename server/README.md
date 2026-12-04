@@ -1,8 +1,8 @@
 # SpaceDesk MVP : serveur Windows
 
-Projette un écran d'un PC Windows vers un smartphone ou une tablette (ou tout appareil
-avec un navigateur) via le Wi-Fi local. Cette première version est un **miroir d'écran** diffusé en
-MJPEG sur HTTPS. Elle ne remplace pas encore un vrai écran étendu (voir « Limites »).
+Projette un écran d'un PC Windows vers un smartphone ou une tablette Android via le Wi-Fi local.
+Cette première version diffuse un **miroir d'écran** en H.264 sur UDP. L'établissement de session
+reste authentifié par HTTPS/PIN. Elle ne remplace pas encore un vrai écran étendu (voir « Limites »).
 
 > L'application ouvre une petite fenêtre Windows permettant de sélectionner l'écran et d'activer
 > ou d'arrêter le partage.
@@ -16,7 +16,6 @@ MJPEG sur HTTPS. Elle ne remplace pas encore un vrai écran étendu (voir « Lim
 | Système | Windows 10 ou 11 (la Desktop Duplication API n'existe que sous Windows) |
 | SDK | .NET 11 SDK : https://dotnet.microsoft.com/download |
 | Réseau | PC et téléphone sur le **même réseau local** |
-| Navigateur côté téléphone | Chrome (Android), Safari (iOS) ou équivalent |
 
 Vérifier l'installation du SDK : `dotnet --version` doit afficher 11.x.
 
@@ -51,11 +50,16 @@ par le client Android. Si le réseau bloque mDNS, utilisez l'adresse IP affiché
 PowerShell en administrateur :
 ```
 netsh advfirewall firewall add rule name="SpaceDesk MVP" dir=in action=allow protocol=TCP localport=5000 profile=private
+netsh advfirewall firewall add rule name="Naga-Viewer H264 UDP" dir=in action=allow protocol=UDP localport=5001 profile=private
 ```
 Pour la supprimer plus tard :
 ```
 netsh advfirewall firewall delete rule name="SpaceDesk MVP"
+netsh advfirewall firewall delete rule name="Naga-Viewer H264 UDP"
 ```
+Le port UDP vidéo vaut toujours le port HTTPS configuré plus un (5001 par défaut).
+Si l'application a déjà été autorisée dans le pare-feu, vérifiez tout de même que la règle UDP
+est présente : le flux vidéo ne passe plus sur la connexion HTTPS/TCP.
 
 ## 3. Configuration (`appsettings.json`)
 
@@ -63,14 +67,14 @@ netsh advfirewall firewall delete rule name="SpaceDesk MVP"
 |---|---|---|
 | `Port` | 5000 | Port TCP du serveur |
 | `Fps` | 30 | Nombre maximal d'images par seconde envoyées |
-| `Quality` | 70 | Qualité JPEG (1 à 100). Plus haut = plus net mais plus de débit |
+| `Quality` | 85 | Qualité H.264 (1 à 100). Plus haut = plus net mais plus de débit |
 | `MaxWidth` | 1280 | Largeur maximale de l'image envoyée (0 = résolution native) |
 | `Pin` | vide | Code d'accès. Vide = 6 chiffres aléatoires à chaque démarrage |
 
 Les valeurs peuvent aussi être surchargées en ligne de commande, par exemple :
 `dotnet run -c Release -- --Stream:Fps=20 --Stream:Quality=60 --Stream:Pin=123456`
 
-Les paramètres **FPS cible**, **largeur maximale** et **qualité JPEG** sont également modifiables
+Les paramètres **FPS cible**, **largeur maximale** et **qualité vidéo H.264** sont également modifiables
 dans **Paramètres** de l'application. Le bouton **Enregistrer** les applique immédiatement et les
 conserve dans `%LOCALAPPDATA%\Naga-Viewer\settings.json` pour les prochains démarrages. Une largeur
 de `0` conserve la résolution native de l'écran. Les variables d'environnement et arguments de
@@ -84,13 +88,9 @@ ligne de commande gardent la priorité sur ces réglages enregistrés.
       │  Desktop Duplication API (DXGI, GPU)
       ▼
  Texture « staging » (copie lisible par le CPU)
-      │  encodage JPEG (+ réduction à MaxWidth)
+      │  pixels BGR bruts (+ réduction à MaxWidth)
       ▼
- FrameHub  ──►  viewer HTTPS n°1 (/stream)
-           ──► viewer HTTPS n°2 (/stream)
-                    │  multipart/x-mixed-replace
-                    ▼
-            <img> dans le navigateur du téléphone
+ FFmpeg/libx264 ──► H.264 ──► UDP ──► Application Android
 ```
 
 ### Diagrammes de flux
@@ -106,11 +106,12 @@ flowchart LR
     subgraph PC["PC Windows"]
         direction LR
         S["Écran Windows"] -->|"Desktop Duplication (DXGI, GPU)"| ST["Texture staging (lisible par le CPU)"]
-        ST -->|"Encodage JPEG + réduction à MaxWidth"| H["FrameHub (dernière image + compteur)"]
-        H --> K["Serveur HTTPS Kestrel"]
+        ST -->|"Pixels BGR bruts + réduction à MaxWidth"| F["FFmpeg/libx264"]
+        F -->|"H.264 Annex B"| U["Transport UDP"]
+        K["Serveur HTTPS Kestrel"] -->|"Session + jeton"| U
     end
-    K -->|"Wi-Fi : multipart/x-mixed-replace"| T["Navigateur du téléphone (balise img)"]
-    T -.->|"GET /stream?pin=..."| K
+    U -->|"Wi-Fi"| T["Application Android (MediaCodec)"]
+    T -.->|"GET /session?pin=..."| K
 ```
 
 #### b) Boucle de capture (`CaptureService`)
@@ -128,36 +129,37 @@ flowchart TD
     E -- "AccessLost" --> G["Détruire la capture, attendre 50 ms"] --> B
     H{"Modifié et intervalle FPS écoulé ?"}
     H -- "Non" --> B
-    H -- "Oui" --> I["Map staging, réduire si &gt; MaxWidth, encoder en JPEG"]
-    I --> J["FrameHub.Publish"] --> B
+    H -- "Oui" --> I["Map staging, réduire si &gt; MaxWidth, convertir en BGR brut"]
+    I --> J["Écrire les pixels dans FFmpeg"] --> B
 ```
 
 #### c) Séquence d'une session de visualisation
 
 ```mermaid
 sequenceDiagram
-    participant T as Téléphone (navigateur)
+    participant T as Application Android
     participant K as Serveur HTTPS (Kestrel)
-    participant H as FrameHub
+    participant H as Hub UDP H.264
     participant C as CaptureService
+    participant F as FFmpeg/libx264
     participant G as GPU (DXGI)
 
-    T->>K: GET /?pin=XXXXXX
-    K-->>T: Page HTML (balise img)
-    T->>K: GET /stream?pin=XXXXXX
-    K->>H: AddViewer()
+    T->>K: GET /session?pin=XXXXXX
+    K-->>T: Port UDP + jeton temporaire
+    T->>H: JOIN (jeton)
+    H->>H: AddViewer()
     Note over C: Viewers supérieur à 0 : la capture démarre
     loop Tant que le viewer est connecté
         C->>G: AcquireNextFrame
         G-->>C: Texture de l'écran
-        C->>C: Copie staging puis encodage JPEG
-        C->>H: Publish(jpeg)
-        H-->>K: Image suivante disponible
-        K-->>T: Bloc multipart image/jpeg
+        C->>C: Copie staging, réduction et conversion BGR
+        C->>F: Pixels bruts
+        F-->>H: H.264 Annex B
+        H-->>T: Paquets UDP H.264
     end
-    T--xK: Fermeture de la page
-    K->>H: RemoveViewer()
-    Note over C: Plus de viewer : capture en pause, dernière image effacée
+    T->>H: LEAVE
+    H->>H: RemoveViewer()
+    Note over C: Plus de viewer : capture en pause
 ```
 
 ### Étape par étape
@@ -181,54 +183,38 @@ Ce mécanisme garantit que la **dernière** modification est toujours envoyée, 
 devient immobile juste après, et qu'on n'encode jamais plus de `Fps` images par seconde.
 Les mises à jour du seul curseur (`LastPresentTime == 0`) sont ignorées.
 
-**3. Encodage JPEG.**
-La texture staging est lue (`Map`) et enveloppée dans un `Bitmap` sans copie. Si la largeur dépasse
-`MaxWidth`, l'image est réduite (interpolation bilinéaire). Elle est ensuite compressée en JPEG avec
-la qualité configurée.
+**3. Encodage sans compression intermédiaire.**
+La texture staging est lue (`Map`), réduite si nécessaire à `MaxWidth`, puis convertie en pixels BGR
+bruts. FFmpeg reçoit ces pixels directement sur son entrée standard : aucun JPEG n'est produit entre
+la capture et l'encodage H.264. `Quality` règle le CRF de libx264; une valeur plus élevée améliore
+l'image au prix d'un débit réseau plus important.
 
-**4. Distribution (`FrameHub.cs`).**
-Le hub conserve la dernière image et un compteur de séquence. Chaque viewer attend « une séquence
-différente de la dernière qu'il a envoyée ». Un viewer lent saute donc des images au lieu
-d'accumuler du retard : la latence reste bornée.
+**4. Protocole réseau.**
+`GET /session` authentifie la tablette par PIN et lui fournit un port UDP ainsi qu'un jeton temporaire.
+Après JOIN, FFmpeg encode les images en H.264 Annex B et le hub les fragmente en datagrammes UDP.
+Android assemble les unités d'accès et les décode avec MediaCodec.
 
-**5. Protocole réseau (`SharingServer.cs`).**
-`GET /stream` répond en `multipart/x-mixed-replace; boundary=frame`. Chaque image est envoyée sous
-la forme :
-```
---frame
-Content-Type: image/jpeg
-Content-Length: <taille>
+**5. Économie de ressources.**
+Le compteur de viewers (`FrameHub.Viewers`) active la capture au premier JOIN et la met en pause
+à la dernière déconnexion.
 
-<octets JPEG>
-```
-Les navigateurs affichent ce type de flux directement dans une balise `<img>` et remplacent
-l'image à chaque nouveau bloc.
-
-**6. Économie de ressources.**
-Le compteur de viewers (`FrameHub.Viewers`) active la capture à la première connexion et la met en
-pause à la dernière déconnexion. La dernière image est alors effacée pour ne jamais servir une
-image périmée au viewer suivant.
-
-**7. Reprise sur incident.**
+**6. Reprise sur incident.**
 Si DXGI signale `AccessLost` (changement de résolution, écran de sécurité UAC, verrouillage de la
 session, changement d'écran principal), la capture est détruite puis recréée automatiquement. La
-page web se reconnecte seule en cas d'interruption du flux.
+application Android peut se reconnecter seule en cas d'interruption du flux.
 
-**8. Sécurité.**
+**7. Sécurité.**
 Kestrel chiffre les connexions avec TLS. Le certificat auto-signé est créé et conservé dans le
 magasin de certificats personnel de l'utilisateur Windows. La tablette compare son empreinte
 SHA-256 à celle affichée sur le PC lors de la première connexion; l'application mémorise ensuite
 cette empreinte et refuse tout certificat dont l'empreinte diffère. Toutes les routes exigent également le
-paramètre `?pin=`; sa comparaison est faite en temps constant. La page `/` relaie le PIN vers
-`/stream`.
+paramètre `?pin=`; sa comparaison est faite en temps constant.
 
 ### Endpoints
 
 | Route | Rôle |
 |---|---|
-| `/?pin=…` | Page de visualisation plein écran |
-| `/stream?pin=…` | Flux MJPEG continu |
-| `/frame.jpg?pin=…` | Une seule image (utile pour tester avec un navigateur ou `curl`) |
+| `/session?pin=…` | Création de session H.264; retourne le port UDP et un jeton temporaire |
 
 ### Structure du projet
 
@@ -238,8 +224,9 @@ paramètre `?pin=`; sa comparaison est faite en temps constant. La page `/` rela
 | `MainForm.cs` | Sélection dynamique de l'écran et commandes d'activation/arrêt |
 | `SharingServer.cs` | Démarrage/arrêt Kestrel, middleware PIN et endpoints |
 | `DisplaySelection.cs` | Sélection d'écran partagée avec le service de capture |
-| `CaptureService.cs` | Capture DXGI, encodage JPEG, reprise sur erreur |
-| `FrameHub.cs` | Options (`StreamOptions`) et distribution des images aux viewers |
+| `CaptureService.cs` | Capture DXGI, alimentation raw de FFmpeg, reprise sur erreur |
+| `UdpH264Hub.cs` | Sessions, encodage FFmpeg/libx264 et transport vidéo UDP |
+| `FrameHub.cs` | Compteur de viewers connectés |
 | `appsettings.json` | Configuration par défaut |
 | `CLAUDE.md` | Contexte du projet pour Claude Code |
 
@@ -249,13 +236,13 @@ paramètre `?pin=`; sa comparaison est faite en temps constant. La page `/` rela
 - Si l'image saccade : baisser `Quality` (50-60), `MaxWidth` (960) ou `Fps` (15-20).
 - Le débit dépend beaucoup du contenu : un bureau statique consomme très peu, une vidéo plein
   écran beaucoup plus (de l'ordre de plusieurs dizaines de Mbit/s à 30 FPS en haute qualité).
-- Le MJPEG est volontairement simple. Le H.264 prévu en phase 3 réduira nettement débit et latence.
+- Le H.264 est encodé par FFmpeg/libx264 et transporté sur UDP avec ACK applicatifs JOIN/ALIVE/LEAVE.
 
 ## 6. Dépannage
 
 | Symptôme | Causes probables et solutions |
 |---|---|
-| La page ne s'ouvre pas sur le téléphone | Pare-feu (voir règle manuelle), réseau Windows classé « Public » (le passer en « Privé »), téléphone sur un autre réseau, « isolation des clients » activée sur la box ou le point d'accès |
+| Le client ne trouve pas le serveur | Pare-feu (voir règle manuelle), réseau Windows classé « Public » (le passer en « Privé »), téléphone sur un autre réseau, « isolation des clients » activée sur la box ou le point d'accès |
 | « PIN requis » (401) | PIN absent ou faux dans l'URL. Utiliser une adresse affichée dans la fenêtre |
 | Écran noir ou figé | Écran verrouillé ou invite UAC (la capture reprend ensuite toute seule), ou aucune modification récente de l'écran. Changer d'écran dans la fenêtre force la réinitialisation de la capture |
 | Erreur au démarrage de la capture | Session Bureau à distance (RDP) : la duplication ne fonctionne en général pas dans ce cas. Essayer en session locale. Vérifier aussi le pilote graphique |
@@ -266,8 +253,7 @@ paramètre `?pin=`; sa comparaison est faite en temps constant. La page `/` rela
 ## 7. Sécurité
 
 - Le flux et le PIN sont chiffrés en **HTTPS**. Le certificat est auto-signé : vérifiez son
-  empreinte sur le PC avant de l'approuver sur Android. Un navigateur peut afficher un avertissement
-  de confiance pour ce certificat.
+  empreinte sur le PC avant de l'approuver sur Android.
 - Le PIN limite l'accès d'un curieux du réseau mais n'est pas une protection forte (pas de limite
   de tentatives).
 - N'exposez pas le port 5000 sur Internet (pas de redirection de port sur la box).
@@ -277,7 +263,7 @@ paramètre `?pin=`; sa comparaison est faite en temps constant. La page `/` rela
 - Miroir d'un écran choisi (pas d'écran étendu).
 - Pas de curseur dans l'image, pas de contrôle tactile ni clavier.
 - Un seul écran à la fois; l'écran peut être sélectionné ou changé depuis l'interface.
-- MJPEG plus gourmand que le H.264.
+- H.264 via UDP, avec un léger coût CPU côté encodeur Windows.
 
 ## 9. Suite prévue
 

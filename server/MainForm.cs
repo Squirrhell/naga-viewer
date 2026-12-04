@@ -7,6 +7,12 @@ namespace ViewerMvp.Server;
 
 internal sealed class MainForm : Form
 {
+    private static readonly string ApplicationVersion =
+        typeof(MainForm).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion.Split('+')[0] ?? "1.0.0";
+
     private static readonly Color Purple = Color.FromArgb(119, 25, 197);
     private static readonly Color PurpleDark = Color.FromArgb(91, 13, 157);
     private static readonly Color Canvas = Color.FromArgb(244, 241, 247);
@@ -149,7 +155,7 @@ internal sealed class MainForm : Form
         var footer = new Label
         {
             Dock = DockStyle.Fill,
-            Text = "Partage local",
+            Text = $"Naga-Viewer v{ApplicationVersion}",
             TextAlign = ContentAlignment.MiddleLeft,
             ForeColor = Color.FromArgb(228, 209, 245),
             Font = new Font("Segoe UI", 8.5f)
@@ -366,7 +372,7 @@ internal sealed class MainForm : Form
         AddSettingInput(settingsCard, "FPS cible (1–120)", _fpsInput, _options.Fps, 1, 120, 55);
         AddSettingInput(settingsCard, "Largeur max. (0 = native)", _maxWidthInput,
             _options.MaxWidth, 0, 7680, 93);
-        AddSettingInput(settingsCard, "Qualité JPEG (1–100)", _qualityInput,
+        AddSettingInput(settingsCard, "Qualité vidéo H.264 (1–100)", _qualityInput,
             _options.Quality, 1, 100, 131);
 
         var startupLabel = CreateLabel("Démarrer avec Windows", 9, FontStyle.Bold, Ink);
@@ -442,7 +448,7 @@ internal sealed class MainForm : Form
     {
         if (!TryReadSetting(_fpsInput, "FPS cible", 1, 120, out var fps) ||
             !TryReadSetting(_maxWidthInput, "Largeur maximale", 0, 7680, out var maxWidth) ||
-            !TryReadSetting(_qualityInput, "Qualité JPEG", 1, 100, out var quality))
+            !TryReadSetting(_qualityInput, "Qualité vidéo", 1, 100, out var quality))
             return;
 
         try
@@ -459,9 +465,12 @@ internal sealed class MainForm : Form
             return;
         }
 
+        var restartEncoder = _options.Fps != fps || _options.Quality != quality;
         _options.Fps = fps;
         _options.MaxWidth = maxWidth;
         _options.Quality = quality;
+        if (restartEncoder)
+            _server.RestartEncoder();
         _settingsStatus.Text = "Enregistré et appliqué.";
     }
 
@@ -645,7 +654,7 @@ internal sealed class MainForm : Form
                 await _server.StartAsync();
                 _status.Text = "Partage actif";
                 UpdatePinDisplay(isRunning: true);
-                var urls = SharingServer.GetViewerUrls(_options);
+                var urls = SharingServer.GetStreamUrls(_options);
                 var viewerAddresses = urls.Count > 0
                     ? string.Join(Environment.NewLine, urls)
                     : "Aucune adresse IPv4 de réseau local disponible.";
