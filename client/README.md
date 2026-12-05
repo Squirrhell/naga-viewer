@@ -55,6 +55,8 @@ son certificat, l'application demande une nouvelle vérification; s'il renouvell
 redemande le nouveau code.
 Dans l'écran du flux, le bouton en haut active le plein écran et masque l'en-tête; toucher l'image
 ou utiliser Retour quitte le plein écran. La flèche de l'application revient à la liste des serveurs.
+Pendant que le panneau du flux est affiché, l'écran reste allumé; cette protection est retirée en
+quittant le flux ou en mettant l'application en arrière-plan.
 
 Pour la connexion manuelle, entrer l'adresse IPv4 du PC, par exemple `192.168.1.25:5000`,
 puis vérifier l'empreinte affichée dans l'application Windows avant de l'approuver et saisir le PIN.
