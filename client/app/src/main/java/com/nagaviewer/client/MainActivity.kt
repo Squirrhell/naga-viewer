@@ -124,16 +124,19 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        updateKeepScreenOn()
         startDiscovery()
     }
 
     override fun onPause() {
         stopDiscovery()
+        updateKeepScreenOn(false)
         super.onPause()
     }
 
     override fun onDestroy() {
         stopCurrentStream()
+        updateKeepScreenOn(false)
         streamExecutor.shutdownNow()
         certificateExecutor.shutdownNow()
         super.onDestroy()
@@ -485,6 +488,7 @@ class MainActivity : Activity() {
 
         homePanel.visibility = View.GONE
         viewerPanel.visibility = View.VISIBLE
+        updateKeepScreenOn()
         screenImage.setImageDrawable(null)
         viewerTitle.text = endpoint.name
         viewerStatus.text = "Connexion à ${endpoint.name}…"
@@ -579,8 +583,17 @@ class MainActivity : Activity() {
         setFullscreen(false)
         stopCurrentStream()
         viewerPanel.visibility = View.GONE
+        updateKeepScreenOn(false)
         homePanel.visibility = View.VISIBLE
         screenImage.setImageDrawable(null)
+    }
+
+    private fun updateKeepScreenOn(enabled: Boolean = viewerPanel.visibility == View.VISIBLE) {
+        if (enabled) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     @Suppress("DEPRECATION")
